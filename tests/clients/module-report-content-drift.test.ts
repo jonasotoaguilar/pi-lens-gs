@@ -27,11 +27,19 @@ import {
 	clearReviewGraphWorkspaceCache,
 	flushReviewGraphPersistsForTests,
 	getCachedReviewGraph,
+	waitForReviewGraphPersistsForTests,
 } from "../../clients/review-graph/builder.js";
 import { removeTempDirSync } from "./test-utils.js";
 
 const dirs: string[] = [];
 let previousDataDir: string | undefined;
+
+/** Every fixture mtime is a FIXED whole second, so the recorded
+ *  `size:mtimeMs` claim depends on these constants and never on the clock the
+ *  test happens to run at. A drift case is then one `utimesSync` to another
+ *  constant — no sleeping for the filesystem's timestamp granularity. */
+const PROJECT_MTIME_S = 1_600_000_000;
+const TOUCHED_MTIME_S = PROJECT_MTIME_S + 5;
 
 /** A two-file project so the report has real graph-derived sections. */
 function makeProject(): { root: string; target: string } {
@@ -44,17 +52,10 @@ function makeProject(): { root: string; target: string } {
 		path.join(root, "src", "consumer.ts"),
 		"import { hubFn } from './hub';\nexport const used = hubFn();\n",
 	);
-	return { root, target };
-}
-
-async function waitForFile(filePath: string, timeoutMs = 5000): Promise<void> {
-	const start = Date.now();
-	while (!fs.existsSync(filePath)) {
-		if (Date.now() - start > timeoutMs) {
-			throw new Error(`Timed out waiting for ${filePath}`);
-		}
-		await new Promise((resolve) => setTimeout(resolve, 10));
+	for (const file of ["src/hub.ts", "src/consumer.ts"]) {
+		fs.utimesSync(path.join(root, file), PROJECT_MTIME_S, PROJECT_MTIME_S);
 	}
+	return { root, target };
 }
 
 /** Build, persist, and drop the memory entry so the next read hydrates the
@@ -62,8 +63,17 @@ async function waitForFile(filePath: string, timeoutMs = 5000): Promise<void> {
 async function persistSnapshot(root: string): Promise<void> {
 	await buildOrUpdateGraph(root, [], new FactStore());
 	flushReviewGraphPersistsForTests();
-	await waitForFile(
-		path.join(getProjectDataDir(root), "cache", "review-graph.json.gz"),
+	// The builder's own drain seam, not a raw timer wait: it resolves once the
+	// in-flight persist requests have settled, so the file check below is a
+	// statement about a completed write rather than a race with one.
+	await waitForReviewGraphPersistsForTests();
+	const snapshot = path.join(
+		getProjectDataDir(root),
+		"cache",
+		"review-graph.json.gz",
+	);
+	expect(fs.existsSync(snapshot), `no persisted snapshot at ${snapshot}`).toBe(
+		true,
 	);
 	clearReviewGraphWorkspaceCache();
 }
@@ -90,8 +100,7 @@ describe("module_report content drift (#1961 sibling)", () => {
 
 		// A touch: identical bytes, `size:mtimeMs` moved. The served graph is a
 		// pre-touch graph and the report must say so.
-		const stat = fs.statSync(target);
-		fs.utimesSync(target, stat.atimeMs / 1000, (stat.mtimeMs + 5_000) / 1000);
+		fs.utimesSync(target, TOUCHED_MTIME_S, TOUCHED_MTIME_S);
 
 		const report = await moduleReport(target, root);
 		expect(getCachedReviewGraph(root)).toBeDefined();
@@ -121,8 +130,7 @@ describe("module_report content drift (#1961 sibling)", () => {
 		process.env.PILENS_DATA_DIR = path.join(root, "data");
 		await persistSnapshot(root);
 
-		const stat = fs.statSync(target);
-		fs.utimesSync(target, stat.atimeMs / 1000, (stat.mtimeMs + 5_000) / 1000);
+		fs.utimesSync(target, TOUCHED_MTIME_S, TOUCHED_MTIME_S);
 
 		const report = await moduleReport(target, root);
 		const note = report.warnings?.find((w) => w.startsWith("Graph is stale:"));

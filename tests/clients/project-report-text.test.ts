@@ -70,16 +70,17 @@ function setHead(root: string, headSha: string, branch = "main"): void {
 	);
 }
 
-/** Move a file's mtime forward without changing a byte — a TOUCH (a formatter
- *  no-op, a re-save, a checkout): the `size:mtimeMs` axis the entry records
- *  moves while the content stays identical. */
-function touchMtime(file: string, seconds = 5): void {
-	const stat = fs.statSync(file);
-	fs.utimesSync(
-		file,
-		stat.atimeMs / 1000,
-		(stat.mtimeMs + seconds * 1000) / 1000,
-	);
+/** Move a file's mtime to a FIXED instant without changing a byte — a TOUCH (a
+ *  formatter no-op, a re-save, a checkout): the `size:mtimeMs` axis the entry
+ *  records moves while the content stays identical. An explicit `utimesSync`
+ *  is the whole mutation, so no sleep for filesystem timestamp granularity is
+ *  involved and the recorded `sig` this drifts away from is the census
+ *  fixture's own creation stat. */
+const TOUCHED_MTIME_S = 1_600_000_005;
+const EDITED_MTIME_S = 1_600_000_060;
+
+function touchMtime(file: string): void {
+	fs.utimesSync(file, TOUCHED_MTIME_S, TOUCHED_MTIME_S);
 }
 
 /** Source files `buildCensusFixture` writes: hub, consumer, entry/main,
@@ -436,6 +437,13 @@ describe("projectReport — default text cell strict census (#5150 R2)", () => {
 		fs.writeFileSync(
 			path.join(env.tmpDir, "clients", "hub.ts"),
 			"export function hubFn() {\n\treturn 42;\n}\n",
+		);
+		// An explicit instant as well as the byte change, so the drift this case
+		// asserts never rests on two writes landing in one mtime tick.
+		fs.utimesSync(
+			path.join(env.tmpDir, "clients", "hub.ts"),
+			EDITED_MTIME_S,
+			EDITED_MTIME_S,
 		);
 
 		const report = await projectReport(env.tmpDir);
