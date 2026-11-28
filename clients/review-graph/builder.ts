@@ -83,7 +83,10 @@ import {
 	TreeSitterSymbolExtractor,
 } from "../tree-sitter-symbol-extractor.js";
 import { withTreeSitterRoot } from "../tree-sitter-shared.js";
-import { incrementDegradationCount } from "../degradation-ledger.js";
+import {
+	incrementDegradationCount,
+	recordDegradationOnce,
+} from "../degradation-ledger.js";
 import {
 	createGitIdentityResolver,
 	resolveGitIdentity,
@@ -92,6 +95,7 @@ import {
 
 import {
 	formatReviewGraphRevisionDriftNote,
+	type ReviewGraphContentDrift,
 	type ReviewGraphRevisionDrift,
 } from "./revision-drift.js";
 import { buildSymbolId } from "./symbol-id.js";
@@ -1147,11 +1151,15 @@ export function getCachedReviewGraph(cwd: string): ReviewGraph | undefined {
 	// "graph: cold" symptom). Possibly a few edits stale, which is fine for a
 	// navigation read. Warm the in-memory cache so repeat reads in this process
 	// skip the disk read. loadPersistedGraph already rebuilt the indexes.
-	// #300: this read is BLIND — nothing downstream content-verifies it, so a
-	// stamped snapshot from a different HEAD/worktree must be dropped here.
-	// #1961: a snapshot stamped for a DIFFERENT WORKTREE is dropped here; one
-	// stamped at a different HEAD is served and marked drifted. See
-	// loadPersistedGraph for the one-policy rationale.
+	// #300: this READ is content-blind — and stays so, because the accessor is on
+	// the edit pipeline's hot path — so a stamped snapshot from a different
+	// HEAD/worktree must be dropped here.
+	// #1961: a snapshot stamped for a DIFFERENT WORKTREE is dropped here; one at
+	// a different HEAD is served and marked drifted. See loadPersistedGraph for
+	// the one-policy rationale.
+	// #1961 sibling: what the read does NOT do is content-verify; the CONSUMERS
+	// do, through `getReviewGraphContentDrift` (see below), which stats the
+	// claimed signatures per render and reports drift or an unverified sweep.
 	const disk = loadPersistedGraph(cwd, {
 		verifyWorktreeIdentity: true,
 		allowPartial: true,
@@ -1198,6 +1206,109 @@ export function getReviewGraphRevisionDrift(
 // (module_report) gets the accessor and its renderer from one place (#1961).
 export { formatReviewGraphRevisionDriftNote };
 
+/**
+ * Documented bound on the content-drift sweep: one `statSync` per claimed
+ * file, no hashing, no content reads. 2,000 stats measured at ~4-8 ms on the
+ * reference laptop (`sourceSignatureEntry` per path), which keeps a
+ * 10k-file report's added cost in the same order as the sections it already
+ * renders. A larger project reports "at least" rather than a false exact
+ * count (#1961 sibling, S4).
+ */
+const REVIEW_GRAPH_CONTENT_DRIFT_STAT_CAP = 2000;
+
+/** Test-only override so the capped cell needs no 2,001-file fixture. */
+let _reviewGraphContentDriftCapForTests: number | undefined;
+export function _setReviewGraphContentDriftCapForTests(cap?: number): void {
+	_reviewGraphContentDriftCapForTests = cap;
+}
+
+//
+// One bounded record for the PARTIAL sweep: the ledger's once-per-subject
+// tally (`clients/degradation-ledger.ts`), not a process-lifetime latch. The
+// ledger owns the once-key and resets it with the session, so a large project
+// records the cap once per workspace per session however many reports render.
+function recordContentDriftCap(
+	cwd: string,
+	checked: number,
+	cap: number,
+): void {
+	recordDegradationOnce({
+		kind: "review-graph-content-drift-capped",
+		subject: normalizeMapKey(cwd),
+		// The durable row carries metadata but not the reason (see
+		// logDurableDegradation), so the counts a monitor needs live here.
+		metadata: { checked, cap },
+		reason: `stopped at the ${cap}-stat cap after checking ${checked} file signature(s)`,
+	});
+}
+
+function reviewGraphContentDriftCap(): number {
+	const configured = _reviewGraphContentDriftCapForTests;
+	if (configured === undefined) return REVIEW_GRAPH_CONTENT_DRIFT_STAT_CAP;
+	return Number.isFinite(configured) && configured > 0
+		? Math.floor(configured)
+		: REVIEW_GRAPH_CONTENT_DRIFT_STAT_CAP;
+}
+
+/**
+ * Content drift for `cwd`'s currently cached graph, computed NOW (#1961
+ * sibling): the stat-only sweep the sweep path already trusts, applied to a
+ * graph that is being SERVED rather than rebuilt.
+ *
+ * `getCachedReviewGraph` hydrates the persisted disk snapshot verifying only
+ * the worktree identity, so a graph built before uncommitted edits is served
+ * as current. This is the fact that ends the silence: it stats every file the
+ * entry CLAIMS and compares the `size:mtimeMs` signature the build recorded
+ * (`sourceSignatureEntry`, the same producer — no second signature spelling).
+ * No hashing: the `sig` axis is what the model names, and a touch is drift.
+ *
+ * Derived, never stored: a cached copy would keep claiming drift after the
+ * files moved back, and would miss an edit that landed after the last read
+ * (#1961 review F3). Callers ask on every render.
+ *
+ * Deliberately NOT called from `getCachedReviewGraph`: that accessor is on the
+ * edit pipeline's hot path, and this sweep costs one stat per claimed file.
+ *
+ * THREE STATES, because "we compared everything and it matched" and "we
+ * stopped early and what we saw matched" are not the same answer (defect shape
+ * 10):
+ *  - every claimed signature compared, none drifted -> `undefined` (freshness
+ *    earned, so no consumer renders a note);
+ *  - drift found -> a fact with `drifted > 0`, rendered as "at least N" when
+ *    the sweep also capped;
+ *  - capped with a clean checked prefix -> a fact with `drifted === 0` and
+ *    `capped: true`, whose `total` lets the note say how much was never
+ *    compared. Returning `undefined` here is the defect: at every consumer it
+ *    is indistinguishable from the first state.
+ */
+export function getReviewGraphContentDrift(
+	cwd: string,
+): ReviewGraphContentDrift | undefined {
+	const entry = _workspaceGraphCache.get(normalizeMapKey(cwd));
+	if (!entry || entry.fileSignatures.size === 0) return undefined;
+	const cap = reviewGraphContentDriftCap();
+	const total = entry.fileSignatures.size;
+	let checked = 0;
+	let drifted = 0;
+	let capped = false;
+	for (const [file, claimed] of entry.fileSignatures) {
+		if (checked >= cap) {
+			capped = true;
+			break;
+		}
+		checked += 1;
+		if (sourceSignatureEntry(file) !== claimed) drifted += 1;
+	}
+	// The only answer that needs no note: the whole claimed population was
+	// compared and nothing drifted. A capped sweep always answers, even at 0.
+	if (!capped && drifted === 0) return undefined;
+	// The partial sweep is an observable degradation in BOTH capped states.
+	if (capped) recordContentDriftCap(cwd, checked, cap);
+	return { drifted, checked, capped, total };
+}
+
+// Re-exported for the same reason as the revision note above: module_report
+// loads the builder dynamically but renders this wording synchronously.
 function makeCtx(
 	filePath: string,
 	cwd: string,
@@ -1428,10 +1539,12 @@ function isWithinReviewGraphSizeLimit(file: string): boolean {
 // process starts specifically to skip a slow walk — this one is a cheap
 // flag alongside a walk that already ran).
 //
-// TTL default matches project-report.ts's STALE_THRESHOLD_MS (15 minutes):
-// long enough that a single flag isn't thrashed by back-to-back builds, short
-// enough that a repo shrink or a `.pi-lens.json`/env cap raise is noticed
-// without restarting the process.
+// TTL default is 15 minutes: long enough that a single flag isn't thrashed by
+// back-to-back builds, short enough that a repo shrink or a
+// `.pi-lens.json`/env cap raise is noticed without restarting the process.
+// (It used to match project-report.ts's `STALE_THRESHOLD_MS`; that constant is
+// gone — the report's staleness verdict is content-anchored now, #1961
+// sibling.)
 const DEFAULT_REVIEW_GRAPH_SIZE_SKIP_TTL_MS = 15 * 60_000;
 
 const _sizeSkipTtl = lazyEnvNumber(

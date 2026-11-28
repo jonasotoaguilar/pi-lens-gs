@@ -12,6 +12,7 @@ import {
 } from "../../clients/project-report.js";
 import {
 	_resetReviewGraphBuildAttemptsForTests,
+	_setReviewGraphContentDriftCapForTests,
 	_setReviewGraphEntryBudgetForTests,
 	buildOrUpdateGraph,
 	clearReviewGraphWorkspaceCache,
@@ -19,6 +20,7 @@ import {
 	getCachedReviewGraph,
 	waitForReviewGraphPersistsForTests,
 } from "../../clients/review-graph/builder.js";
+import { formatReviewGraphContentDriftNote } from "../../clients/review-graph/revision-drift.js";
 import { createTempFile, setupTestEnvironment } from "./test-utils.js";
 
 // #5150 Round 2 (text-first project_report): strict per-section census for the
@@ -37,8 +39,11 @@ afterEach(() => {
 	while (cleanups.length) cleanups.pop()?.();
 	clearReviewGraphWorkspaceCache();
 	_resetReviewGraphBuildAttemptsForTests();
-	_resetProjectReportBuildGuardForTests();
+	// Pre-existing budget/cap seams are reset so a sibling case cannot inherit
+	// a narrowed sweep.
+	_setReviewGraphContentDriftCapForTests();
 	_setReviewGraphEntryBudgetForTests();
+	_resetProjectReportBuildGuardForTests();
 	if (previousDataDir === undefined) delete process.env.PILENS_DATA_DIR;
 	else process.env.PILENS_DATA_DIR = previousDataDir;
 });
@@ -64,6 +69,25 @@ function setHead(root: string, headSha: string, branch = "main"): void {
 		`${headSha}\n`,
 	);
 }
+
+/** Move a file's mtime to a FIXED instant without changing a byte — a TOUCH (a
+ *  formatter no-op, a re-save, a checkout): the `size:mtimeMs` axis the entry
+ *  records moves while the content stays identical. An explicit `utimesSync`
+ *  is the whole mutation, so no sleep for filesystem timestamp granularity is
+ *  involved and the recorded `sig` this drifts away from is the census
+ *  fixture's own creation stat. */
+const TOUCHED_MTIME_S = 1_600_000_005;
+const EDITED_MTIME_S = 1_600_000_060;
+
+function touchMtime(file: string): void {
+	fs.utimesSync(file, TOUCHED_MTIME_S, TOUCHED_MTIME_S);
+}
+
+/** Source files `buildCensusFixture` writes: hub, consumer, entry/main,
+ *  isolated/dead, dirA/a, dirA/a2, dirB/b. The drift cases below pin this
+ *  population as a literal so an assertion can never compare the artifact's
+ *  count to itself. */
+const CENSUS_FILES = 7;
 
 async function buildCensusFixture(cwd: string) {
 	createTempFile(
@@ -235,7 +259,7 @@ describe("projectReport — default text cell strict census (#5150 R2)", () => {
 			);
 		}
 		for (const note of trust.notes) {
-			if (/^Graph is stale:/.test(note)) continue; // owned by STALENESS
+			if (note.startsWith("Graph is stale:")) continue; // owned by STALENESS
 			expect(trustLines).toContain(`  note: ${note}`);
 		}
 
@@ -333,8 +357,10 @@ describe("projectReport — default text cell strict census (#5150 R2)", () => {
 	});
 
 	it("partitions staleness into its own trailing block", () => {
-		const staleNote =
-			"Graph is stale: built 99m ago. Sections below may miss it.";
+		// The staleness note is the content-drift sentence (S1), derived from
+		// `trust.contentDrift` by the same formatter both reports render.
+		const contentDrift = { drifted: 1, checked: 7, capped: false, total: 7 };
+		const staleNote = formatReviewGraphContentDriftNote(contentDrift);
 		const report = {
 			available: true,
 			trust: {
@@ -350,6 +376,7 @@ describe("projectReport — default text cell strict census (#5150 R2)", () => {
 					sampleSize: 4,
 				},
 				stale: true,
+				contentDrift,
 				lowCoverage: false,
 				notes: ["a coverage note", staleNote],
 			},
@@ -362,7 +389,9 @@ describe("projectReport — default text cell strict census (#5150 R2)", () => {
 		const text = renderTextProjectReport(report);
 		const trustLines = linesUnder(text, "TRUST:");
 		expect(trustLines).toContain("  note: a coverage note");
-		expect(trustLines.find((l) => l.includes("99m ago"))).toBeUndefined();
+		expect(
+			trustLines.find((l) => l.includes("Graph is stale:")),
+		).toBeUndefined();
 		const stalenessLines = linesUnder(text, "STALENESS:");
 		expect(stalenessLines).toContain(`  - ${staleNote}`);
 		// Trailing block: after LAST BUILD, with only UNRENDERED following it.
@@ -373,11 +402,9 @@ describe("projectReport — default text cell strict census (#5150 R2)", () => {
 		expect(all[all.length - 1].startsWith("UNRENDERED:")).toBe(true);
 	});
 
-	it("routes the real stale producer's note into the STALENESS block", async () => {
-		// #5150 R2 hardening: drive the real computeTrust producer (a graph whose
-		// builtAt is past the staleness threshold) instead of hand-planting the
-		// note, so a producer-wording edit cannot silently move staleness back
-		// inline into TRUST with no red.
+	it("keeps an old build time as information, with no staleness verdict", async () => {
+		// S1: `stale` is content-anchored. An unchanged tree is never stale just
+		// because the clock moved; the build time stays a TRUST fact.
 		const env = makeEnv();
 		await buildCensusFixture(env.tmpDir);
 		const graph = getCachedReviewGraph(env.tmpDir);
@@ -386,16 +413,107 @@ describe("projectReport — default text cell strict census (#5150 R2)", () => {
 
 		const report = await projectReport(env.tmpDir);
 		expect(report.available).toBe(true);
+		expect(report.trust!.stale).toBe(false);
+		expect(report.trust!.contentDrift).toBeUndefined();
+		expect(
+			report.trust!.notes.some((note) => note.startsWith("Graph is stale:")),
+		).toBe(false);
+
+		const text = renderTextProjectReport(report);
+		expect(text).not.toContain("STALENESS:");
+		expect(text).not.toMatch(/^Graph is stale:/m);
+		// The build time is still rendered, just not as a staleness claim.
+		expect(linesUnder(text, "TRUST:")).toContain(
+			`  built: ${report.trust!.graphBuiltAt}`,
+		);
+	});
+
+	it("routes the real content-drift producer's note into the STALENESS block", async () => {
+		// #5150 R2 hardening: drive the real computeTrust producer (an edit after
+		// the build) instead of hand-planting the note, so a producer-wording edit
+		// cannot silently move staleness back inline into TRUST with no red.
+		const env = makeEnv();
+		await buildCensusFixture(env.tmpDir);
+		fs.writeFileSync(
+			path.join(env.tmpDir, "clients", "hub.ts"),
+			"export function hubFn() {\n\treturn 42;\n}\n",
+		);
+		// An explicit instant as well as the byte change, so the drift this case
+		// asserts never rests on two writes landing in one mtime tick.
+		fs.utimesSync(
+			path.join(env.tmpDir, "clients", "hub.ts"),
+			EDITED_MTIME_S,
+			EDITED_MTIME_S,
+		);
+
+		const report = await projectReport(env.tmpDir);
+		expect(report.available).toBe(true);
 		expect(report.trust!.stale).toBe(true);
+		expect(report.trust!.contentDrift).toEqual({
+			drifted: 1,
+			checked: CENSUS_FILES,
+			capped: false,
+			total: CENSUS_FILES,
+		});
 		const staleNote = report.trust!.notes.find((note) =>
 			note.startsWith("Graph is stale:"),
 		);
 		expect(staleNote, "producer emitted no stale note").toBeDefined();
+		expect(staleNote).toContain("1 of 7 file signatures drifted");
 
 		const text = renderTextProjectReport(report);
 		expect(linesUnder(text, "TRUST:")).not.toContain(`  note: ${staleNote}`);
 		expect(linesUnder(text, "STALENESS:")).toContain(`  - ${staleNote}`);
 		expect(text.split("\n").at(-1)?.startsWith("UNRENDERED:")).toBe(true);
+	});
+
+	it("reports a capped clean sweep as unverified, not fresh and not stale", async () => {
+		// S4, state 3 on the rendered surface: the sweep stopped before comparing
+		// every claimed signature, so "nothing drifted" is not freshness. The
+		// sentence must travel in the STALENESS block (owned there by
+		// stalenessNotesOf) and must never read as "Graph is stale".
+		const env = makeEnv();
+		await buildCensusFixture(env.tmpDir);
+		_setReviewGraphContentDriftCapForTests(2);
+
+		const report = await projectReport(env.tmpDir);
+		expect(report.available).toBe(true);
+		expect(report.trust!.stale).toBe(false);
+		expect(report.trust!.contentDrift).toEqual({
+			drifted: 0,
+			checked: 2,
+			capped: true,
+			total: CENSUS_FILES,
+		});
+		const unverifiedNote = report.trust!.notes.find((note) =>
+			note.includes("not compared"),
+		);
+		expect(unverifiedNote, "producer emitted no unverified note").toBeDefined();
+		expect(unverifiedNote).toContain("2 of");
+		expect(unverifiedNote).not.toContain("Graph is stale");
+		expect(unverifiedNote!.toLowerCase()).not.toContain("fresh");
+
+		const text = renderTextProjectReport(report);
+		expect(linesUnder(text, "TRUST:")).not.toContain(
+			`  note: ${unverifiedNote}`,
+		);
+		expect(linesUnder(text, "STALENESS:")).toContain(`  - ${unverifiedNote}`);
+	});
+
+	it("reports an mtime-only touch as drift without claiming content changed", async () => {
+		// The axis is `sig` (`size:mtimeMs`), so a touch IS drift; the wording must
+		// still not assert that the file's content changed (#1961 sibling).
+		const env = makeEnv();
+		await buildCensusFixture(env.tmpDir);
+		touchMtime(path.join(env.tmpDir, "entry", "main.ts"));
+
+		const report = await projectReport(env.tmpDir);
+		expect(report.trust!.stale).toBe(true);
+		const staleNote = report.trust!.notes.find((note) =>
+			note.startsWith("Graph is stale:"),
+		);
+		expect(staleNote).toContain("size or mtime");
+		expect(staleNote).not.toMatch(/content (changed|differs)/i);
 	});
 
 	it("routes revision drift into the STALENESS block, not TRUST", async () => {

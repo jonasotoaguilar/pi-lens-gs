@@ -41,7 +41,9 @@ import { normalizeMapKey, toProjectRelativePath } from "./path-utils.js";
 import { loadProjectSnapshotWithoutWordIndex } from "./project-snapshot.js";
 import {
 	formatReviewGraphRevisionDriftNote,
+	type ReviewGraphContentDrift,
 	type ReviewGraphRevisionDrift,
+	reviewGraphContentDriftNote,
 } from "./review-graph/revision-drift.js";
 import type { ReviewGraph } from "./review-graph/types.js";
 
@@ -78,9 +80,23 @@ interface ProjectReportTrust {
 		 * edges exist yet (e.g. a graph with no jsts files). */
 		sampleSize: number;
 	};
-	/** True when the graph is older than a "trust this without a refresh"
-	 * threshold. */
+	/** True when the graph's own per-file source signatures no longer match the
+	 * files on disk — content-anchored, never age-derived (#1961 sibling, S1).
+	 * An unchanged tree reading this as `true` is the defect this field used to
+	 * have: it was `Date.now() - builtAt > 15 min`, so it claimed staleness on
+	 * pure wall-clock age. The build time stays available as information.
+	 * Exactly `contentDrift.drifted > 0`: a sweep that capped with a clean
+	 * checked prefix is UNVERIFIED, which this boolean does not claim either way
+	 * (see `contentDrift` and the note in `notes`). */
 	stale: boolean;
+	/**
+	 * #1961 sibling: present when the served graph's recorded `size:mtimeMs`
+	 * signatures no longer match the files on disk (drift), OR when the sweep
+	 * capped before comparing every claimed signature (unverified — `drifted` is
+	 * 0 and `capped` is true, with `total` naming how many were claimed).
+	 * Derived per render, never cached on the cache entry.
+	 */
+	contentDrift?: ReviewGraphContentDrift;
 	/**
 	 * #1961: present when the served snapshot was persisted at a different
 	 * commit than the current HEAD. The read path verifies tree identity, not
@@ -192,7 +208,6 @@ export interface ProjectReport {
 }
 
 const DEFAULT_LIMIT = 10;
-const STALE_THRESHOLD_MS = 15 * 60_000; // 15 minutes
 const LOW_COVERAGE_THRESHOLD = 0.8;
 const DEAD_WEIGHT_DISCLAIMER =
 	"Low confidence: dynamic imports, runtime registration, and test-only " +
@@ -296,6 +311,9 @@ function computeTrust(
 	// by `projectReport` to keep the module graph acyclic, and the value must be
 	// computed per render, never cached (#1961 review F3).
 	drift: ReviewGraphRevisionDrift | undefined,
+	// The content-drift fact, from the same producer and read the same way. It
+	// is what makes `stale` content-anchored (#1961 sibling, S1/S3).
+	contentDrift: ReviewGraphContentDrift | undefined,
 ): ProjectReportTrust {
 	const filesCovered = graph.fileNodes.size;
 	const snapshot = loadProjectSnapshotWithoutWordIndex(cwd);
@@ -333,8 +351,13 @@ function computeTrust(
 	const sampleSize = exact + imp + receiverType + nameOnly;
 	const frac = (n: number) => (sampleSize > 0 ? n / sampleSize : 0);
 
-	const ageMs = Date.now() - Date.parse(graph.builtAt);
-	const stale = Number.isFinite(ageMs) && ageMs > STALE_THRESHOLD_MS;
+	// S1: staleness is a statement about CONTENT. Wall-clock age says nothing —
+	// an untouched tree is current however long ago it was built — so the
+	// verdict reads the drift fact and the build time stays information.
+	// S4: a capped sweep that found nothing in its checked prefix is UNVERIFIED,
+	// which is neither stale nor fresh: `stale` stays false and the unverified
+	// sentence travels in `notes` from the shared selector below.
+	const stale = contentDrift !== undefined && contentDrift.drifted > 0;
 	const lowCoverage =
 		coverage < LOW_COVERAGE_THRESHOLD ||
 		graph.persistCoverage?.partial === true;
@@ -344,12 +367,11 @@ function computeTrust(
 	// rather than dropping it. Age alone would not catch a branch switch made
 	// minutes ago, so the revision difference gets its own note.
 	if (drift) notes.push(formatReviewGraphRevisionDriftNote(drift));
-	if (stale) {
-		const ageMin = Math.round(ageMs / 60_000);
-		notes.push(
-			`Graph is stale: built ${ageMin}m ago. Sections below may miss recent edits — run pilens_rebuild or re-analyze to refresh.`,
-		);
-	}
+	// The one decision point: drift, unverified, or nothing (freshness earned).
+	const contentDriftNote = contentDrift
+		? reviewGraphContentDriftNote(contentDrift)
+		: undefined;
+	if (contentDriftNote) notes.push(contentDriftNote);
 	if (lowCoverage) {
 		if (graph.persistCoverage?.partial) {
 			const p = graph.persistCoverage;
@@ -384,6 +406,7 @@ function computeTrust(
 			sampleSize,
 		},
 		stale,
+		...(contentDrift ? { contentDrift } : {}),
 		...(drift ? { revisionDrift: drift } : {}),
 		lowCoverage,
 		persistCoverage: graph.persistCoverage?.partial
@@ -819,6 +842,7 @@ export async function projectReport(
 		buildOrUpdateGraph,
 		isGraphBuildInFlight,
 		getReviewGraphRevisionDrift,
+		getReviewGraphContentDrift,
 	} = await import("./review-graph/builder.js");
 	let graph: ReviewGraph | undefined;
 	try {
@@ -893,7 +917,14 @@ export async function projectReport(
 	const degrees = buildFileDegrees(graph);
 	// Computed on THIS render, from the workspace entry's stamped commit and the
 	// worktree's HEAD right now — never from a value cached beside the graph.
-	const trust = computeTrust(graph, cwd, getReviewGraphRevisionDrift(cwd));
+	const trust = computeTrust(
+		graph,
+		cwd,
+		getReviewGraphRevisionDrift(cwd),
+		// The stat-only content sweep, wrong to run inside the accessor: it is on
+		// the edit pipeline's hot path (#1961 sibling, S4).
+		getReviewGraphContentDrift(cwd),
+	);
 	const hubs = await computeHubs(graph, degrees, cwd, limit, focusTerms);
 	const { entryPoints, entryPointFiles } = computeEntryPoints(
 		graph,
@@ -1074,16 +1105,20 @@ export function renderTextProjectReport(report: ProjectReport): string {
 	return lines.join("\n");
 }
 
-/** Notes owned by the trailing STALENESS block: the age sentence computeTrust
- * emits when `trust.stale`, and the revision-drift sentence from #1961
- * (recomputed from the same producer, so its wording cannot drift from the
- * note). Membership is re-derived from the same producers (same file) rather
- * than tagged at creation, so a future note cannot silently join or leave
- * the block. */
+/** Notes owned by the trailing STALENESS block: the content-drift sentences
+ * computeTrust emits (the drift sentence, or the "Graph unverified" sentence
+ * for a capped sweep with a clean checked prefix), and the revision-drift
+ * sentence from #1961. All are re-derived from the same producers (same file)
+ * rather than tagged at creation, so a future note cannot silently join or
+ * leave the block. */
 function stalenessNotesOf(trust: ProjectReportTrust): Set<string> {
 	const owned = new Set<string>();
-	for (const note of trust.notes) {
-		if (/^Graph is stale: built \d+m ago\./.test(note)) owned.add(note);
+	if (trust.contentDrift) {
+		// Same selector the producer used, so the trailing-block owner and the
+		// note itself cannot disagree (drift sentence, unverified sentence, or none
+		// when the sweep verified every claimed signature).
+		const note = reviewGraphContentDriftNote(trust.contentDrift);
+		if (note) owned.add(note);
 	}
 	if (trust.revisionDrift)
 		owned.add(formatReviewGraphRevisionDriftNote(trust.revisionDrift));

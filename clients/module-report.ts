@@ -46,6 +46,11 @@ import {
 } from "./call-graph.js";
 import { resolveImportToFiles } from "./review-graph/import-resolvers.js";
 import { buildSymbolId } from "./review-graph/symbol-id.js";
+// The content-drift wording is import-free by design (like the revision one), so
+// this report can render it synchronously — the same shape `project-report.ts`
+// uses — while the builder (and its tree-sitter graph) stays on the dynamic
+// import path below.
+import { reviewGraphContentDriftNote } from "./review-graph/revision-drift.js";
 import type { ReviewGraph, ReviewGraphEdgeKind } from "./review-graph/types.js";
 import type { Symbol as ExtractedSymbol } from "./symbol-types.js";
 import { classifyTreeSitterWasmError } from "./tree-sitter-client.js";
@@ -273,7 +278,25 @@ interface ModuleCallGraph {
 export interface ModuleReport {
 	/** False when the file is unreadable or has no symbols and no graph node. */
 	available: boolean;
-	staleness: "fresh" | "unavailable";
+	/**
+	 * How current this report's contents are — the WEAKEST link among what it
+	 * shows, and the token the text header prints in brackets:
+	 *  - `fresh`      every section is either read from disk now (symbols) or,
+	 *                 when a graph snapshot was served, fully verified: the
+	 *                 content-drift sweep compared every claimed signature;
+	 *  - `stale`      a `Graph is stale:` warning is present — the served
+	 *                 snapshot's claimed signatures drifted;
+	 *  - `unverified` a `Graph unverified:` warning is present — the sweep
+	 *                 capped before comparing every claimed signature, so the
+	 *                 graph-derived sections are neither stale nor verified;
+	 *  - `unavailable` this report could not be built at all (unreadable file,
+	 *                 or no symbols and no graph node).
+	 * Before the #1961 sibling work this field meant only "the report is
+	 * available", so the header printed `[fresh]` directly above a
+	 * `Graph is stale:` warning. The token and the note now answer the same
+	 * question, and a drift warning can never sit under `[fresh]`.
+	 */
+	staleness: "fresh" | "stale" | "unverified" | "unavailable";
 	path: string;
 	/** Present when the report degraded because parsing/extraction failed. */
 	error?: string;
@@ -2045,6 +2068,19 @@ export async function moduleReport(
 	// other branch's importers and call edges as current, under a builtAt that
 	// looks fresh. Computed per call, never cached.
 	let revisionDriftNote: string | undefined;
+	// #1961 sibling: the same served-snapshot read can also be a graph built
+	// before uncommitted edits. Its importers, blast radius and call edges came
+	// from those pre-edit bytes under a `builtAt` that looks fresh, so the
+	// content-drift caveat travels the same way the revision one does: one
+	// producer, one wording, every report surface (S5). The shared selector also
+	// carries the THIRD state — a capped sweep with a clean checked prefix, which
+	// is neither stale nor verified fresh (S4) — so this report cannot present
+	// "I stopped early and saw nothing" as "nothing changed".
+	let contentDriftNote: string | undefined;
+	// The header token's other half: `fresh` is earned only when the sweep
+	// verified every claimed signature (or no graph was served at all, in which
+	// case every section shown is read from disk now).
+	let graphVerdict: "fresh" | "stale" | "unverified" = "fresh";
 	try {
 		const {
 			getCachedReviewGraph,
@@ -2052,11 +2088,20 @@ export async function moduleReport(
 			getReviewGraphSizeSkipVerdict,
 			getReviewGraphRevisionDrift,
 			formatReviewGraphRevisionDriftNote,
+			getReviewGraphContentDrift,
 		} = await import("./review-graph/builder.js");
 		graph = getCachedReviewGraph(cwd);
 		graphFileCap = getReviewGraphSizeSkipVerdict(cwd)?.maxFileCount;
 		const drift = graph ? getReviewGraphRevisionDrift(cwd) : undefined;
 		if (drift) revisionDriftNote = formatReviewGraphRevisionDriftNote(drift);
+		const contentDrift = graph ? getReviewGraphContentDrift(cwd) : undefined;
+		// The shared selector: drift sentence, unverified sentence when the sweep
+		// capped clean, nothing when every claimed signature was verified. Silence
+		// for the capped-clean case is the shape this change removes.
+		if (contentDrift) {
+			contentDriftNote = reviewGraphContentDriftNote(contentDrift);
+			graphVerdict = contentDrift.drifted > 0 ? "stale" : "unverified";
+		}
 		callGraphIdentity = graph
 			? (() => {
 					const identity = getReviewGraphCacheIdentity(cwd, graph);
@@ -2097,6 +2142,7 @@ export async function moduleReport(
 	// Every graph-derived section below (who-uses-this, blast radius, call
 	// edges) came from the served snapshot, so the caveat belongs with them.
 	if (revisionDriftNote) warnings.push(revisionDriftNote);
+	if (contentDriftNote) warnings.push(contentDriftNote);
 	if (callbackError) {
 		warnings.push(`Failed to extract callbacks: ${callbackError}`);
 		logLatency({
@@ -2196,7 +2242,8 @@ export async function moduleReport(
 			: "none";
 	const report: ModuleReport = {
 		available: entries.length > 0 || hasGraphNode,
-		staleness: entries.length === 0 && !hasGraphNode ? "unavailable" : "fresh",
+		staleness:
+			entries.length === 0 && !hasGraphNode ? "unavailable" : graphVerdict,
 		path: toDisplayPath(absPath, cwd),
 		language: kind ?? undefined,
 		lineCount,

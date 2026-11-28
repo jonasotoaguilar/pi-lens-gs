@@ -1830,6 +1830,16 @@ export type DegradationKind =
 	 */
 	| "resource-sampler-tick-overlapped"
 	/**
+	 * `review-graph-content-drift-capped`: #1961 sibling: `getReviewGraphContentDrift`
+	 * (`clients/review-graph/builder.ts`) stat-checks every file the served graph
+	 * CLAIMS and stopped at its documented stat cap before reaching them all, so
+	 * the content-drift fact it answers with is "at least N" rather than an exact
+	 * count (S4). Subject is the cwd key; reason carries the checked count and the
+	 * cap. Once per subject: a large project's every `project_report` render would
+	 * otherwise repeat the same partial-sweep tally.
+	 */
+	| "review-graph-content-drift-capped"
+	/**
 	 * `review-graph-memory-cap`: #3071: the live review graph exceeded its element/byte cap
 	 * (`clients/review-graph/builder.ts`) and centrality selection had to trim
 	 * to the cap. Subject is the cwd; reason carries the pre-trim size.

@@ -41,12 +41,24 @@
 (* run (addFileToGraph: the run-local store). Content, imports and symbols  *)
 (* are read in separate awaits (ensureReviewGraphFacts), so a same-file     *)
 (* dispatch that lands between them replaces the shared store's record on   *)
-(* the pre-#3552 code and one node mixes two content versions. The private  *)
+(* the pre-#3552 code and one node mixes two content versions. The private   *)
 (* run store makes that dispatch invisible, which is the property this      *)
 (* model now checks. Extract is split into the content read (ReadContent)    *)
-(* and the derived read (ReadFacts), with DispatchWrite landing between     *)
-(* them; SharedStore = FALSE is the merged #3552 behaviour (PR #3746), TRUE *)
+(* and the derived read (ReadFacts), with DispatchWrite landing between      *)
+(* them; SharedStore = FALSE is the merged #3552 behaviour (PR #3746), TRUE  *)
 (* the pre-fix shared store.                                                *)
+(*                                                                         *)
+(* #1961 sibling: the SERVED read and its content-drift fact.               *)
+(* getCachedReviewGraph serves the memory entry, else hydrates the persisted *)
+(* snapshot after verifying only the worktree identity, so a graph built     *)
+(* before uncommitted edits is served as current. project_report and        *)
+(* module_report then ask getReviewGraphContentDrift, which stats every file *)
+(* the entry CLAIMS and compares the sig (size:mtimeMs) it recorded —        *)
+(* stat-only (no hash: the `sig` axis), capped at a documented bound, and    *)
+(* derived per call, never stored on the entry (#1961 review F3). A TOUCH     *)
+(* alone is drift. ReadDrift models that read: it records the OBSERVATION     *)
+(* (driftSeen) and the FACT the consumer rendered (driftNoted), which         *)
+(* ServedDriftNoted keeps equal.                                              *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -81,10 +93,13 @@ VARIABLES
                     \* derived facts came from two versions
     staleServed,    \* history: a build served a graph as current while a file
                     \* it claims is stale
-    regressed       \* history: a promotion put older content for some file on disk
+    regressed,      \* history: a promotion put older content for some file on disk
+    driftSeen,      \* history: a served read observed a claimed sig that no
+                    \* longer matches the disk
+    driftNoted      \* history: ...and that read rendered the drift fact
 
 vars == <<c, st, writes, seq, lastObs, mem, outbox, disk, bld, mixed,
-          staleServed, regressed>>
+          staleServed, regressed, driftSeen, driftNoted>>
 
 Init ==
     /\ c = [f \in Files |-> 1]
@@ -99,6 +114,8 @@ Init ==
     /\ mixed = FALSE
     /\ staleServed = FALSE
     /\ regressed = FALSE
+    /\ driftSeen = FALSE
+    /\ driftNoted = FALSE
 
 \* who = a process (a pi-observed write: it bumps that process's projectSeq)
 \* or "ext" (an IDE, git, a formatter outside pi).
@@ -111,7 +128,8 @@ Write(f, who, newContent) ==
        THEN /\ seq' = [seq EXCEPT ![who] = @ + 1]
             /\ lastObs' = [lastObs EXCEPT ![who][f] = seq[who] + 1]
        ELSE UNCHANGED <<seq, lastObs>>
-    /\ UNCHANGED <<mem, outbox, disk, bld, mixed, staleServed, regressed>>
+    /\ UNCHANGED <<mem, outbox, disk, bld, mixed, staleServed, regressed,
+                    driftSeen, driftNoted>>
 
 \* builtAtProjectSeq: only a process with a seq hint records one.
 At(p) == IF p \in Observers THEN seq[p] ELSE 0
@@ -131,7 +149,7 @@ StartSweep(p) ==
           THEN \* exact match: serve the base as current (tier 1 or tier 2)
                /\ staleServed' = (staleServed \/ Stale(base))
                /\ mem' = [mem EXCEPT ![p] = [base EXCEPT !.at = At(p)]]
-               /\ UNCHANGED <<bld, regressed>>
+               /\ UNCHANGED <<bld, regressed, driftSeen, driftNoted>>
           ELSE /\ bld' = [bld EXCEPT ![p] =
                     [kind |-> IF base.ok THEN "inc" ELSE "full",
                      phase |-> "stat", base |-> base, S |-> S,
@@ -139,7 +157,7 @@ StartSweep(p) ==
                      T |-> {}, H |-> [f \in Files |-> 0], X |-> [f \in Files |-> 0],
                      SD |-> [f \in Files |-> 0],
                      at |-> At(p)]]
-               /\ UNCHANGED <<mem, staleServed, regressed>>
+               /\ UNCHANGED <<mem, staleServed, regressed, driftSeen, driftNoted>>
     /\ UNCHANGED <<c, st, writes, seq, lastObs, outbox, disk, mixed>>
 
 \* ---- seq fast path (trySeqFastpath) ----
@@ -154,7 +172,8 @@ StartFastpath(p) ==
               T |-> {}, H |-> [f \in Files |-> 0], X |-> [f \in Files |-> 0],
               SD |-> [f \in Files |-> 0],
               at |-> seq[p]]]
-    /\ UNCHANGED <<c, st, writes, seq, lastObs, mem, outbox, disk, mixed, staleServed, regressed>>
+    /\ UNCHANGED <<c, st, writes, seq, lastObs, mem, outbox, disk, mixed,
+                    staleServed, regressed, driftSeen, driftNoted>>
 
 \* confirmContentChanged: hash the candidates now.
 Confirm(p) ==
@@ -164,7 +183,8 @@ Confirm(p) ==
                  !.H = [f \in Files |-> IF f \in b.C THEN c[f] ELSE b.base.hash[f]],
                  !.T = {f \in b.C : c[f] /= b.base.hash[f]},
                  !.phase = "confirmed"]]
-    /\ UNCHANGED <<c, st, writes, seq, lastObs, mem, outbox, disk, mixed, staleServed, regressed>>
+    /\ UNCHANGED <<c, st, writes, seq, lastObs, mem, outbox, disk, mixed,
+                    staleServed, regressed, driftSeen, driftNoted>>
 
 \* addFileToGraph's content read: the version each extracted file's content
 \* (lineCount, exported) is recorded from. For a full build it also fixes the
@@ -178,7 +198,8 @@ ReadContent(p) ==
           THEN [b EXCEPT !.X = c, !.H = c, !.T = Files, !.phase = "content-read"]
           ELSE [b EXCEPT !.X = [f \in Files |-> IF f \in b.T THEN c[f] ELSE b.base.content[f]],
                          !.phase = "content-read"]]
-    /\ UNCHANGED <<c, st, writes, seq, lastObs, mem, outbox, disk, mixed, staleServed, regressed>>
+    /\ UNCHANGED <<c, st, writes, seq, lastObs, mem, outbox, disk, mixed,
+                    staleServed, regressed, driftSeen, driftNoted>>
 
 \* A same-file dispatch lands between the content read and the derived read and
 \* overwrites the shared store's record for f with the content it read (c[f]).
@@ -188,7 +209,8 @@ DispatchWrite(p) ==
     /\ bld[p] /= NoBuild /\ bld[p].phase = "content-read"
     /\ LET b == bld[p] IN
        \E f \in ES(b) : bld' = [bld EXCEPT ![p].SD[f] = c[f]]
-    /\ UNCHANGED <<c, st, writes, seq, lastObs, mem, outbox, disk, mixed, staleServed, regressed>>
+    /\ UNCHANGED <<c, st, writes, seq, lastObs, mem, outbox, disk, mixed,
+                    staleServed, regressed, driftSeen, driftNoted>>
 
 \* Whether a file this build is extracting has a shared-store record newer
 \* than the version its content read recorded.
@@ -203,7 +225,8 @@ ReadFacts(p) ==
     /\ LET b == bld[p] IN
        /\ bld' = [bld EXCEPT ![p] = [b EXCEPT !.phase = "extracted"]]
        /\ mixed' = (mixed \/ (SharedStore /\ MixedHere(p)))
-    /\ UNCHANGED <<c, st, writes, seq, lastObs, mem, outbox, disk, staleServed, regressed>>
+    /\ UNCHANGED <<c, st, writes, seq, lastObs, mem, outbox, disk,
+                    staleServed, regressed, driftSeen, driftNoted>>
 
 \* The signature the fast path records for a candidate.
 FpSig(b) ==
@@ -222,7 +245,8 @@ Install(p) ==
           \* #260: pure drift is not re-persisted; a re-extract is.
           /\ outbox' = IF b.T /= {} /\ p \in Writers THEN [outbox EXCEPT ![p] = e] ELSE outbox
     /\ bld' = [bld EXCEPT ![p] = NoBuild]
-    /\ UNCHANGED <<c, st, writes, seq, lastObs, disk, mixed, staleServed, regressed>>
+    /\ UNCHANGED <<c, st, writes, seq, lastObs, disk, mixed, staleServed, regressed,
+                    driftSeen, driftNoted>>
 
 \* handleWorkerResult rename, any time later (cross-process late losers).
 Promote(p) ==
@@ -230,7 +254,8 @@ Promote(p) ==
     /\ disk' = outbox[p]
     /\ regressed' = (regressed \/ (disk.ok /\ \E f \in Files : outbox[p].content[f] < disk.content[f]))
     /\ outbox' = [outbox EXCEPT ![p] = NoEntry]
-    /\ UNCHANGED <<c, st, writes, seq, lastObs, mem, bld, mixed, staleServed>>
+    /\ UNCHANGED <<c, st, writes, seq, lastObs, mem, bld, mixed, staleServed,
+                    driftSeen, driftNoted>>
 
 \* Idle eviction / clearReviewGraphWorkspaceCache / a restart: the next build
 \* hydrates from disk. Only the observer re-hydrates; a non-observer starts
@@ -238,13 +263,45 @@ Promote(p) ==
 Evict(p) ==
     /\ p \in Observers /\ mem[p].ok /\ bld[p] = NoBuild
     /\ mem' = [mem EXCEPT ![p] = NoEntry]
-    /\ UNCHANGED <<c, st, writes, seq, lastObs, outbox, disk, bld, mixed, staleServed, regressed>>
+    /\ UNCHANGED <<c, st, writes, seq, lastObs, outbox, disk, bld, mixed, staleServed, regressed,
+                    driftSeen, driftNoted>>
+
+\* ---- the served read and its content-drift fact (#1961 sibling) ----
+\* getCachedReviewGraph serves the memory entry when this process has one,
+\* else HYDRATES the persisted snapshot into memory (tier 3) after verifying
+\* only the worktree identity. The consumer then asks
+\* getReviewGraphContentDrift, a stat-only sweep over the files the entry
+\* CLAIMS: a mismatch between the recorded sig and the disk's current stat is
+\* drift, and a TOUCH alone produces one (the axis is `sig`, not content).
+\*
+\* The two history halves are recorded separately so the shipped arm is
+\* checkable: it OBSERVES a mismatch and RENDERS the fact, so ServedDriftNoted
+\* holds. Both bits are STICKY HISTORY: the model records that a read once
+\* observed a mismatch and once rendered a fact, and proves those two always
+\* move together. It does NOT prove that a resolved drift stops being
+\* reported — that is a property of the shipped code deriving the fact per
+\* call, pinned by tests/clients/review-graph/content-drift.test.ts ("clears by
+\* itself when the files move back", "clears when a rebuild lands"), not by
+\* this model. The README's hand-run mutant records driftSeen without
+\* driftNoted and violates the invariant, so it is not vacuous.
+ReadDrift(p) ==
+    /\ bld[p] = NoBuild
+    /\ LET e == IF mem[p].ok THEN mem[p] ELSE disk IN
+       /\ e.ok
+       /\ LET DR == \E f \in Files : e.sig[f] /= st[f] IN
+          /\ driftSeen' = (driftSeen \/ DR)
+          /\ driftNoted' = (driftNoted \/ DR)
+          \* tier 3 warms the memory entry with what it served.
+          /\ mem' = IF mem[p].ok THEN mem ELSE [mem EXCEPT ![p] = [e EXCEPT !.at = At(p)]]
+    /\ UNCHANGED <<c, st, writes, seq, lastObs, outbox, disk, bld, mixed,
+                    staleServed, regressed>>
 
 Next ==
     \/ \E f \in Files, who \in Observers \union {"ext"}, nc \in BOOLEAN : Write(f, who, nc)
     \/ \E p \in Procs :
          \/ StartSweep(p) \/ StartFastpath(p) \/ Confirm(p) \/ ReadContent(p)
          \/ DispatchWrite(p) \/ ReadFacts(p) \/ Install(p) \/ Promote(p) \/ Evict(p)
+         \/ ReadDrift(p)
 
 Spec == Init /\ [][Next]_vars
 
@@ -274,4 +331,15 @@ NodeSingleVersion == ~mixed
 
 \* Non-vacuity: the late-loser regression (#3509 shape) is reachable here.
 DiskNoRegression == ~regressed
+
+\* The served read reports what it observed. `getReviewGraphContentDrift` is
+\* derived per call, so any read that saw a claimed signature no longer match
+\* the disk also rendered the fact. The halves are separate variables so a
+\* model that records the observation without the note reds (the README's
+\* hand-run mutant); the shipped arm sets both from one comparison.
+\* NOT modelled, and not claimed by this invariant: CLEARING. Both variables
+\* are sticky history, so nothing here says a resolved mismatch stops being
+\* reported — the unit tests named in the ReadDrift comment pin that, and the
+\* model must not be read as covering it.
+ServedDriftNoted == driftSeen = driftNoted
 =============================================================================
